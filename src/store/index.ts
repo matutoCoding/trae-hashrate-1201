@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import type { Venue, Member, PeriodicRule, Reservation, QuotaRecord, Transaction, GearRental, PreviewItem } from '@/types'
-import { format, addDays, eachDayOfInterval, getDay, startOfMonth, endOfMonth } from 'date-fns'
+import { format, addDays, eachDayOfInterval, getDay, startOfMonth } from 'date-fns'
 
 function generateId(): string {
   return Date.now().toString(36) + Math.random().toString(36).substring(2, 8)
@@ -27,6 +27,22 @@ const GEAR_TYPES = [
   { name: '护肘', price: 8 },
   { name: '护腕', price: 5 },
 ]
+
+const STORAGE_KEY = 'rollrink_store'
+
+function loadFromStorage<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key)
+    if (raw) return JSON.parse(raw) as T
+  } catch { /* ignore */ }
+  return fallback
+}
+
+function saveToStorage(key: string, data: unknown) {
+  try {
+    localStorage.setItem(key, JSON.stringify(data))
+  } catch { /* ignore */ }
+}
 
 const initialVenues: Venue[] = [
   { id: 'v1', name: 'A区-初学者场', capacity: 30, status: 'active', openHours: '09:00-21:00' },
@@ -93,54 +109,24 @@ function generateInitialQuotas(): QuotaRecord[] {
     memberId: m.id,
     yearMonth: ym,
     totalQuota: m.monthlyQuota,
-    usedQuota: Math.floor(Math.random() * m.monthlyQuota),
-    remainQuota: 0,
-  })).map(q => ({ ...q, remainQuota: q.totalQuota - q.usedQuota }))
+    usedQuota: 0,
+    remainQuota: m.monthlyQuota,
+  }))
 }
 
-function generateInitialTransactions(reservations: Reservation[]): Transaction[] {
-  const txns: Transaction[] = []
-  const pastReservations = reservations.filter(r => {
-    const d = new Date(r.date)
-    return d <= new Date() && r.status === 'confirmed'
-  }).slice(0, 8)
-
-  for (const r of pastReservations) {
-    const member = initialMembers.find(m => m.id === r.memberId)
-    const quota = generateInitialQuotas().find(q => q.memberId === r.memberId)
-    const isFree = quota ? quota.usedQuota < quota.totalQuota : true
-    const tx: Transaction = {
-      id: generateId() + 'tx' + txns.length,
-      memberId: r.memberId,
-      reservationId: r.id,
-      type: 'entry',
-      amount: isFree ? 0 : SELF_PAY_PRICE,
-      paymentType: isFree ? 'free' : 'self_pay',
-      date: r.date,
-    }
-
-    if (Math.random() > 0.5) {
-      const gears = GEAR_TYPES.filter(() => Math.random() > 0.4)
-      tx.gearRentals = gears.map((g, i) => ({
-        id: generateId() + 'g' + i,
-        transactionId: tx.id,
-        gearType: g.name,
-        quantity: 1,
-        unitPrice: g.price,
-        returnStatus: Math.random() > 0.3 ? 'returned' as const : 'rented' as const,
-      }))
-      const gearTotal = tx.gearRentals.reduce((s, g) => s + g.unitPrice * g.quantity, 0)
-      tx.amount += gearTotal
-    }
-
-    txns.push(tx)
-  }
-  return txns
+function generateInitialTransactions(): Transaction[] {
+  return []
 }
 
-const initReservations = generateInitialReservations()
-const initQuotas = generateInitialQuotas()
-const initTransactions = generateInitialTransactions(initReservations)
+const persisted = loadFromStorage<{ loaded: boolean } | null>(STORAGE_KEY, null)
+const isFirstRun = !persisted
+
+const initReservations = isFirstRun ? generateInitialReservations() : []
+const initQuotas = isFirstRun ? generateInitialQuotas() : []
+const initTransactions = isFirstRun ? generateInitialTransactions() : []
+const initVenues = isFirstRun ? initialVenues : []
+const initMembers = isFirstRun ? initialMembers : []
+const initRules = isFirstRun ? initialRules : []
 
 interface AppState {
   venues: Venue[]
@@ -165,252 +151,319 @@ interface AppState {
 
   updateReservation: (id: string, data: Partial<Reservation>) => void
   cancelReservation: (id: string) => void
-
   checkIn: (reservationId: string, rentGear: string[]) => void
+
   adjustQuota: (memberId: string, newTotal: number) => void
   resetMonthlyQuotas: () => void
 
   returnGear: (gearRentalId: string, transactionId: string) => void
 }
 
-export const useStore = create<AppState>((set, get) => ({
-  venues: initialVenues,
-  members: initialMembers,
-  periodicRules: initialRules,
-  reservations: initReservations,
-  quotaRecords: initQuotas,
-  transactions: initTransactions,
+function persist(state: Pick<AppState, 'venues' | 'members' | 'periodicRules' | 'reservations' | 'quotaRecords' | 'transactions'>) {
+  saveToStorage(STORAGE_KEY, {
+    loaded: true,
+    venues: state.venues,
+    members: state.members,
+    periodicRules: state.periodicRules,
+    reservations: state.reservations,
+    quotaRecords: state.quotaRecords,
+    transactions: state.transactions,
+  })
+}
 
-  addVenue: (venue) => set(s => ({
-    venues: [...s.venues, { ...venue, id: generateId() }]
-  })),
+export const useStore = create<AppState>((set, get) => {
+  const stored = loadFromStorage<{
+    loaded: boolean
+    venues: Venue[]
+    members: Member[]
+    periodicRules: PeriodicRule[]
+    reservations: Reservation[]
+    quotaRecords: QuotaRecord[]
+    transactions: Transaction[]
+  } | null>(STORAGE_KEY, null)
 
-  updateVenue: (id, data) => set(s => ({
-    venues: s.venues.map(v => v.id === id ? { ...v, ...data } : v)
-  })),
+  return {
+    venues: stored?.loaded ? stored.venues : initVenues,
+    members: stored?.loaded ? stored.members : initMembers,
+    periodicRules: stored?.loaded ? stored.periodicRules : initRules,
+    reservations: stored?.loaded ? stored.reservations : initReservations,
+    quotaRecords: stored?.loaded ? stored.quotaRecords : initQuotas,
+    transactions: stored?.loaded ? stored.transactions : initTransactions,
 
-  archiveVenue: (id) => set(s => ({
-    venues: s.venues.map(v => v.id === id ? { ...v, status: 'archived' as const } : v)
-  })),
+    addVenue: (venue) => {
+      set(s => ({ venues: [...s.venues, { ...venue, id: generateId() }] }))
+      persist(get())
+    },
 
-  addMember: (member) => {
-    const newMember = { ...member, id: generateId() }
-    const ym = getCurrentYearMonth()
-    const quota: QuotaRecord = {
-      id: generateId(),
-      memberId: newMember.id,
-      yearMonth: ym,
-      totalQuota: member.monthlyQuota,
-      usedQuota: 0,
-      remainQuota: member.monthlyQuota,
-    }
-    set(s => ({
-      members: [...s.members, newMember],
-      quotaRecords: [...s.quotaRecords, quota],
-    }))
-  },
+    updateVenue: (id, data) => {
+      set(s => ({ venues: s.venues.map(v => v.id === id ? { ...v, ...data } : v) }))
+      persist(get())
+    },
 
-  updateMember: (id, data) => set(s => ({
-    members: s.members.map(m => m.id === id ? { ...m, ...data } : m)
-  })),
+    archiveVenue: (id) => {
+      set(s => ({ venues: s.venues.map(v => v.id === id ? { ...v, status: 'archived' as const } : v) }))
+      persist(get())
+    },
 
-  addPeriodicRule: (rule) => set(s => ({
-    periodicRules: [...s.periodicRules, { ...rule, id: generateId() }]
-  })),
+    addMember: (member) => {
+      const newMember = { ...member, id: generateId() }
+      const ym = getCurrentYearMonth()
+      const quota: QuotaRecord = {
+        id: generateId(),
+        memberId: newMember.id,
+        yearMonth: ym,
+        totalQuota: member.monthlyQuota,
+        usedQuota: 0,
+        remainQuota: member.monthlyQuota,
+      }
+      set(s => ({
+        members: [...s.members, newMember],
+        quotaRecords: [...s.quotaRecords, quota],
+      }))
+      persist(get())
+    },
 
-  updatePeriodicRule: (id, data) => set(s => ({
-    periodicRules: s.periodicRules.map(r => r.id === id ? { ...r, ...data } : r)
-  })),
+    updateMember: (id, data) => {
+      set(s => ({ members: s.members.map(m => m.id === id ? { ...m, ...data } : m) }))
+      persist(get())
+    },
 
-  deletePeriodicRule: (id) => set(s => ({
-    periodicRules: s.periodicRules.filter(r => r.id !== id)
-  })),
+    addPeriodicRule: (rule) => {
+      set(s => ({ periodicRules: [...s.periodicRules, { ...rule, id: generateId() }] }))
+      persist(get())
+    },
 
-  previewPeriodicGeneration: (ruleId, startDate, endDate) => {
-    const state = get()
-    const rule = state.periodicRules.find(r => r.id === ruleId)
-    if (!rule) return []
+    updatePeriodicRule: (id, data) => {
+      set(s => ({ periodicRules: s.periodicRules.map(r => r.id === id ? { ...r, ...data } : r) }))
+      persist(get())
+    },
 
-    const member = state.members.find(m => m.id === rule.memberId)
-    const venue = state.venues.find(v => v.id === rule.venueId)
-    if (!member || !venue) return []
+    deletePeriodicRule: (id) => {
+      set(s => ({ periodicRules: s.periodicRules.filter(r => r.id !== id) }))
+      persist(get())
+    },
 
-    const start = new Date(startDate)
-    const end = new Date(endDate)
-    const days = eachDayOfInterval({ start, end })
+    previewPeriodicGeneration: (ruleId, startDate, endDate) => {
+      const state = get()
+      const rule = state.periodicRules.find(r => r.id === ruleId)
+      if (!rule) return []
 
-    const items: PreviewItem[] = []
-    for (const day of days) {
-      const dow = DAY_MAP[getDay(day)]
-      if (dow === rule.dayOfWeek) {
-        const dateStr = format(day, 'yyyy-MM-dd')
-        const conflict = state.reservations.some(r =>
-          r.memberId === rule.memberId &&
-          r.date === dateStr &&
+      const member = state.members.find(m => m.id === rule.memberId)
+      const venue = state.venues.find(v => v.id === rule.venueId)
+      if (!member || !venue) return []
+
+      const start = new Date(startDate)
+      const end = new Date(endDate)
+      const days = eachDayOfInterval({ start, end })
+
+      const items: PreviewItem[] = []
+      for (const day of days) {
+        const dow = DAY_MAP[getDay(day)]
+        if (dow === rule.dayOfWeek) {
+          const dateStr = format(day, 'yyyy-MM-dd')
+          const conflict = state.reservations.some(r =>
+            r.venueId === rule.venueId &&
+            r.date === dateStr &&
+            r.status !== 'cancelled' &&
+            !(r.endTime <= rule.startTime || r.startTime >= rule.endTime)
+          )
+          items.push({
+            date: dateStr,
+            dayOfWeek: DAY_NAMES[dow],
+            startTime: rule.startTime,
+            endTime: rule.endTime,
+            venueId: rule.venueId,
+            venueName: venue.name,
+            memberId: rule.memberId,
+            memberName: member.name,
+            conflict,
+            selected: !conflict,
+          })
+        }
+      }
+      return items
+    },
+
+    confirmPeriodicGeneration: (items, ruleId) => {
+      const state = get()
+      const selectedItems = items.filter(i => i.selected && !i.conflict)
+
+      const finalItems = selectedItems.filter(item => {
+        return !state.reservations.some(r =>
+          r.venueId === item.venueId &&
+          r.date === item.date &&
           r.status !== 'cancelled' &&
-          !(r.endTime <= rule.startTime || r.startTime >= rule.endTime)
+          !(r.endTime <= item.startTime || r.startTime >= item.endTime)
         )
-        items.push({
-          date: dateStr,
-          dayOfWeek: DAY_NAMES[dow],
-          startTime: rule.startTime,
-          endTime: rule.endTime,
-          venueId: rule.venueId,
-          venueName: venue.name,
-          memberId: rule.memberId,
-          memberName: member.name,
-          conflict,
-          selected: !conflict,
+      })
+
+      const newReservations: Reservation[] = finalItems.map((item, idx) => ({
+        id: generateId() + 'gen' + idx,
+        memberId: item.memberId,
+        venueId: item.venueId,
+        timeSlotId: '',
+        periodicRuleId: ruleId,
+        date: item.date,
+        startTime: item.startTime,
+        endTime: item.endTime,
+        status: 'confirmed',
+        paymentType: 'free',
+        source: 'periodic',
+      }))
+      set(s => ({
+        reservations: [...s.reservations, ...newReservations],
+      }))
+      persist(get())
+    },
+
+    updateReservation: (id, data) => {
+      set(s => {
+        const updated = s.reservations.map(r => r.id === id ? { ...r, ...data } : r)
+        const target = updated.find(r => r.id === id)
+        if (target && target.status !== 'cancelled') {
+          const overlap = updated.some(r =>
+            r.id !== id &&
+            r.venueId === target.venueId &&
+            r.date === target.date &&
+            r.status !== 'cancelled' &&
+            !(r.endTime <= target.startTime || r.startTime >= target.endTime)
+          )
+          if (overlap) return s
+        }
+        return { reservations: updated }
+      })
+      persist(get())
+    },
+
+    cancelReservation: (id) => {
+      set(s => ({
+        reservations: s.reservations.map(r => r.id === id ? { ...r, status: 'cancelled' as const } : r)
+      }))
+      persist(get())
+    },
+
+    checkIn: (reservationId, rentGear) => {
+      const state = get()
+      const reservation = state.reservations.find(r => r.id === reservationId)
+      if (!reservation) return
+
+      const ym = getCurrentYearMonth()
+      let quota = state.quotaRecords.find(q => q.memberId === reservation.memberId && q.yearMonth === ym)
+      if (!quota) {
+        const member = state.members.find(m => m.id === reservation.memberId)
+        const totalQ = member?.monthlyQuota ?? 8
+        quota = {
+          id: generateId(),
+          memberId: reservation.memberId,
+          yearMonth: ym,
+          totalQuota: totalQ,
+          usedQuota: 0,
+          remainQuota: totalQ,
+        }
+      }
+
+      const isFree = quota.remainQuota > 0
+      const entryAmount = isFree ? 0 : SELF_PAY_PRICE
+      const txId = generateId() + 'tx'
+
+      let gearRentals: GearRental[] | undefined
+      let gearTotal = 0
+      if (rentGear.length > 0) {
+        gearRentals = rentGear.map((gt, i) => {
+          const gearDef = GEAR_TYPES.find(g => g.name === gt)
+          const price = gearDef?.price ?? 10
+          gearTotal += price
+          return {
+            id: generateId() + 'g' + i,
+            transactionId: txId,
+            gearType: gt,
+            quantity: 1,
+            unitPrice: price,
+            returnStatus: 'rented' as const,
+          }
         })
       }
-    }
-    return items
-  },
 
-  confirmPeriodicGeneration: (items, ruleId) => {
-    const state = get()
-    const selectedItems = items.filter(i => i.selected && !i.conflict)
-    const newReservations: Reservation[] = selectedItems.map((item, idx) => ({
-      id: generateId() + 'gen' + idx,
-      memberId: item.memberId,
-      venueId: item.venueId,
-      timeSlotId: '',
-      periodicRuleId: ruleId,
-      date: item.date,
-      startTime: item.startTime,
-      endTime: item.endTime,
-      status: 'confirmed',
-      paymentType: 'free',
-      source: 'periodic',
-    }))
-    set(s => ({
-      reservations: [...s.reservations, ...newReservations],
-    }))
-  },
-
-  updateReservation: (id, data) => set(s => ({
-    reservations: s.reservations.map(r => r.id === id ? { ...r, ...data } : r)
-  })),
-
-  cancelReservation: (id) => set(s => ({
-    reservations: s.reservations.map(r => r.id === id ? { ...r, status: 'cancelled' as const } : r)
-  })),
-
-  checkIn: (reservationId, rentGear) => {
-    const state = get()
-    const reservation = state.reservations.find(r => r.id === reservationId)
-    if (!reservation) return
-
-    const ym = getCurrentYearMonth()
-    let quota = state.quotaRecords.find(q => q.memberId === reservation.memberId && q.yearMonth === ym)
-    if (!quota) {
-      const member = state.members.find(m => m.id === reservation.memberId)
-      const totalQ = member?.monthlyQuota ?? 8
-      quota = {
-        id: generateId(),
+      const newTx: Transaction = {
+        id: txId,
         memberId: reservation.memberId,
-        yearMonth: ym,
-        totalQuota: totalQ,
-        usedQuota: 0,
-        remainQuota: totalQ,
+        reservationId,
+        type: 'entry',
+        amount: entryAmount + gearTotal,
+        paymentType: isFree ? 'free' : 'self_pay',
+        date: reservation.date,
+        gearRentals,
       }
-    }
 
-    const isFree = quota.remainQuota > 0
-    const entryAmount = isFree ? 0 : SELF_PAY_PRICE
-    const txId = generateId() + 'tx'
-
-    let gearRentals: GearRental[] | undefined
-    let gearTotal = 0
-    if (rentGear.length > 0) {
-      gearRentals = rentGear.map((gt, i) => {
-        const gearDef = GEAR_TYPES.find(g => g.name === gt)
-        const price = gearDef?.price ?? 10
-        gearTotal += price
+      set(s => {
+        const updatedQuotas = s.quotaRecords.map(q =>
+          q.id === quota!.id
+            ? { ...q, usedQuota: q.usedQuota + (isFree ? 1 : 0), remainQuota: q.remainQuota - (isFree ? 1 : 0) }
+            : q
+        )
+        if (!s.quotaRecords.find(q => q.id === quota!.id)) {
+          updatedQuotas.push({ ...quota!, usedQuota: isFree ? 1 : 0, remainQuota: quota!.remainQuota - (isFree ? 1 : 0) })
+        }
         return {
-          id: generateId() + 'g' + i,
-          transactionId: txId,
-          gearType: gt,
-          quantity: 1,
-          unitPrice: price,
-          returnStatus: 'rented' as const,
+          reservations: s.reservations.map(r =>
+            r.id === reservationId ? { ...r, status: 'completed' as const, paymentType: isFree ? 'free' as const : 'self_pay' as const } : r
+          ),
+          quotaRecords: updatedQuotas,
+          transactions: [newTx, ...s.transactions],
         }
       })
-    }
+      persist(get())
+    },
 
-    const newTx: Transaction = {
-      id: txId,
-      memberId: reservation.memberId,
-      reservationId,
-      type: 'entry',
-      amount: entryAmount + gearTotal,
-      paymentType: isFree ? 'free' : 'self_pay',
-      date: reservation.date,
-      gearRentals,
-    }
-
-    set(s => {
-      const updatedQuotas = s.quotaRecords.map(q =>
-        q.id === quota!.id
-          ? { ...q, usedQuota: q.usedQuota + (isFree ? 1 : 0), remainQuota: q.remainQuota - (isFree ? 1 : 0) }
-          : q
-      )
-      if (!s.quotaRecords.find(q => q.id === quota!.id)) {
-        updatedQuotas.push({ ...quota!, usedQuota: isFree ? 1 : 0, remainQuota: quota!.remainQuota - (isFree ? 1 : 0) })
-      }
-      return {
-        reservations: s.reservations.map(r =>
-          r.id === reservationId ? { ...r, status: 'completed' as const, paymentType: isFree ? 'free' as const : 'self_pay' as const } : r
-        ),
-        quotaRecords: updatedQuotas,
-        transactions: [newTx, ...s.transactions],
-      }
-    })
-  },
-
-  adjustQuota: (memberId, newTotal) => set(s => {
-    const ym = getCurrentYearMonth()
-    return {
-      quotaRecords: s.quotaRecords.map(q => {
-        if (q.memberId === memberId && q.yearMonth === ym) {
-          const used = q.usedQuota
-          const remain = Math.max(0, newTotal - used)
-          return { ...q, totalQuota: newTotal, remainQuota: remain }
+    adjustQuota: (memberId, newTotal) => {
+      set(s => {
+        const ym = getCurrentYearMonth()
+        return {
+          quotaRecords: s.quotaRecords.map(q => {
+            if (q.memberId === memberId && q.yearMonth === ym) {
+              const used = q.usedQuota
+              const remain = Math.max(0, newTotal - used)
+              return { ...q, totalQuota: newTotal, remainQuota: remain }
+            }
+            return q
+          }),
+          members: s.members.map(m => m.id === memberId ? { ...m, monthlyQuota: newTotal } : m),
         }
-        return q
-      }),
-      members: s.members.map(m => m.id === memberId ? { ...m, monthlyQuota: newTotal } : m),
-    }
-  }),
+      })
+      persist(get())
+    },
 
-  resetMonthlyQuotas: () => set(s => {
-    const ym = getCurrentYearMonth()
-    const newQuotas: QuotaRecord[] = s.members.map(m => {
-      const existing = s.quotaRecords.find(q => q.memberId === m.id && q.yearMonth === ym)
-      if (existing) return existing
-      return {
-        id: generateId() + m.id,
-        memberId: m.id,
-        yearMonth: ym,
-        totalQuota: m.monthlyQuota,
-        usedQuota: 0,
-        remainQuota: m.monthlyQuota,
-      }
-    })
-    return { quotaRecords: newQuotas }
-  }),
+    resetMonthlyQuotas: () => {
+      set(s => {
+        const ym = getCurrentYearMonth()
+        const newQuotas: QuotaRecord[] = s.members.map(m => ({
+          id: generateId() + m.id,
+          memberId: m.id,
+          yearMonth: ym,
+          totalQuota: m.monthlyQuota,
+          usedQuota: 0,
+          remainQuota: m.monthlyQuota,
+        }))
+        return { quotaRecords: newQuotas }
+      })
+      persist(get())
+    },
 
-  returnGear: (gearRentalId, transactionId) => set(s => ({
-    transactions: s.transactions.map(t => {
-      if (t.id !== transactionId || !t.gearRentals) return t
-      return {
-        ...t,
-        gearRentals: t.gearRentals.map(g =>
-          g.id === gearRentalId ? { ...g, returnStatus: 'returned' as const } : g
-        ),
-      }
-    }),
-  })),
-}))
+    returnGear: (gearRentalId, transactionId) => {
+      set(s => ({
+        transactions: s.transactions.map(t => {
+          if (t.id !== transactionId || !t.gearRentals) return t
+          return {
+            ...t,
+            gearRentals: t.gearRentals.map(g =>
+              g.id === gearRentalId ? { ...g, returnStatus: 'returned' as const } : g
+            ),
+          }
+        }),
+      }))
+      persist(get())
+    },
+  }
+})
 
 export { DAY_NAMES, DAY_MAP, SELF_PAY_PRICE, GEAR_TYPES }
